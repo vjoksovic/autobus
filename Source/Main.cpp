@@ -1,12 +1,20 @@
-﻿#include <GL/glew.h>
+#include <GL/glew.h>
 #include <GLFW/glfw3.h>
+#include <cmath>
 #include <vector>
 #include <iostream>
 #include <map>
 #include <string>
+#include <random>
+#include <chrono>
+#include <thread>
 #include <ft2build.h>
 #include FT_FREETYPE_H
+#include <glm/glm.hpp>
+#include <glm/gtc/matrix_transform.hpp>
+#include <glm/gtc/type_ptr.hpp>
 #include "../Header/Util.h"
+#include "../Header/ModelUtil.h"
 
 unsigned bus;
 unsigned doorClosed;
@@ -16,10 +24,25 @@ unsigned control;
 bool isOpen = true;
 bool controlEntered = false;
 bool controlOn = false;
+// Podešavanje: testiranje dubine i uklanjanje naličja (backface culling) – podrazumevano kao ranije:
+// - testiranje dubine UKLJUČENO
+// - uklanjanje naličja ISKLJUČENO (da bi, između ostalog, put/road bio vidljiv)
+bool depthTestEnabled = true;
+bool cullFaceEnabled = false;
 
 int travelers = 0;
+int prevTravelers = 0;
 int punishments = 0;
 bool hasStopped = false;
+const float guyEnterSpeed = 1.2f;  // how fast each guy walks in/out
+
+struct PassengerSlot {
+    float enterT = 0.0f;       // 0 = outside, 1 = inside (animates toward target)
+    int modelIndex = 0;
+    glm::vec3 outsideOffset = glm::vec3(0.0f, 0.0f, 0.0f);  // position along line outside bus
+};
+const int MAX_PASSENGER_SLOTS = 16;  // total passengers (including policeman)
+std::vector<PassengerSlot> passengerSlots;
 
 int screenWidth = 800;
 int screenHeight = 800;
@@ -39,11 +62,39 @@ unsigned int textShader;
 unsigned int lineShader;
 unsigned int doorShader;
 unsigned int controlShader;
+unsigned int busModelShader;
+unsigned int roadShader;
+unsigned int roadTexture = 0;
+unsigned int VAOroad = 0;
+unsigned int VBOroad = 0;
+unsigned int EBOroad = 0;
+int roadIndexCount = 0;
+std::vector<GLMesh> busMeshes;
+std::vector<GLMesh> doorMeshes;
+std::vector<GLMesh> steeringWheelMeshes;
+std::vector<GLMesh> busStationMeshes;  // 3D model at spawn point (guys outside)
+// All guy models (one mesh list per .glb); on passenger increase we pick one at random
+std::vector<std::vector<GLMesh>> guyMeshesList;
+std::vector<float> guyModelScales;  // custom scale per model (same index as guyMeshesList)
+// Policeman: counts as one of 16 passengers; enters with K, leaves automatically at station (modelIndex == -1)
+std::vector<GLMesh> policemanMeshes;
+float policemanScale = 0.18f;
+bool addedPolicemanThisFrame = false;
+// 2D map size: scale with window for better scale, minimum 360 for readability
+static int mapViewportSize() {
+    int s = (screenWidth < screenHeight) ? screenWidth : screenHeight;
+    int size = (int)(0.52f * (float)s);
+    return size < 360 ? 360 : size;
+}
 
 BusState busState = MOVING;
 float stopTimer = 0.0f;          
 const float STOP_DURATION = 10.0f; 
-float originalSpeed = speed;      
+float originalSpeed = speed;
+float doorSlideOffset = 0.0f;       // 3D door slide in road direction (animated)
+const float doorSlideLength = 0.72f; // slide distance = door length when open
+const float doorSlideSpeed = 1.8f;   // how fast door opens/closes
+float roadScrollTime = 0.0f;        // for road zoom while bus is moving (reset when leaving station)      
 
 struct Character {
     unsigned int TextureID; 
@@ -58,7 +109,7 @@ unsigned int VAOcontrol, VBOcontrol, EBOcontrol;
 
 void static manageTravelers(GLFWwindow* window, int button, int action, int mods) {
     if (isOpen) {
-        if (button == GLFW_MOUSE_BUTTON_LEFT && action == GLFW_PRESS && travelers < 50)
+        if (button == GLFW_MOUSE_BUTTON_LEFT && action == GLFW_PRESS && travelers < MAX_PASSENGER_SLOTS)
             travelers++;
         if (button == GLFW_MOUSE_BUTTON_RIGHT && action == GLFW_PRESS && travelers > 0)
             travelers--;
@@ -134,9 +185,10 @@ void static callControl(GLFWwindow* window, int key, int scancode, int action, i
     if (key == GLFW_KEY_K && action == GLFW_PRESS && isOpen) {
         if (!controlEntered) {
             controlOn = !controlOn;
-            if (controlOn) {
-                travelers++;
-                controlEntered = true;
+            controlEntered = true;
+            if (controlOn && travelers < MAX_PASSENGER_SLOTS) {
+                travelers++;  // policeman counts as passenger, enters with K
+                addedPolicemanThisFrame = true;
             }
         }
     }
@@ -170,11 +222,13 @@ void static updateBus(float busX, float busY, std::vector<float> stations, float
         if (nearStation && !hasStopped) {
             busState = STOPPED_AT_STATION;
             stopTimer = 0.0f;
+            isOpen = true; // open door at station
             if (controlOn) {
                 controlOn = false;
                 controlEntered = false;
-                punishments += randomInt(0, travelers - 1);
-                travelers--;
+                if (travelers > 0)
+                    punishments += randomInt(0, travelers - 1);
+                if (travelers > 0) travelers--;  // policeman leaves automatically at station
             }
             hasStopped = true;
         }
@@ -187,6 +241,7 @@ void static updateBus(float busX, float busY, std::vector<float> stations, float
         stopTimer += deltaTime;
         if (stopTimer >= 10.0f) {
             busState = MOVING;
+            isOpen = false; // close door when leaving station
             std::cout << "Autobus kreće sa stanice!" << std::endl;
         }
     }
@@ -457,7 +512,9 @@ void static drawBus(unsigned int busShader, unsigned int VAObus, unsigned int bu
     glBindTexture(GL_TEXTURE_2D, 0);
 }
 
-void static drawDoor(unsigned int doorShader, unsigned int VAOdoor, bool isOpen)
+// Draw 2D door in current viewport. vpWidth/vpHeight = viewport size (for ortho); doorX,Y, doorW,H = position and size in viewport pixels.
+void static drawDoor(unsigned int doorShader, unsigned int VAOdoor, bool isOpen,
+    int vpWidth, int vpHeight, float doorX, float doorY, float doorWidth, float doorHeight)
 {
     GLint lastProgram = 0;
     GLint lastVAO = 0;
@@ -475,17 +532,12 @@ void static drawDoor(unsigned int doorShader, unsigned int VAOdoor, bool isOpen)
 
     glUseProgram(doorShader);
 
-    const float doorWidth  = 700.0f;
-    const float doorHeight = 900.0f;
-    const float doorX = 60.0f;     
-    const float doorY = 80.0f;      
-
     float ortho[16] = {
-        2.0f / screenWidth, 0.0f,               0.0f, 0.0f,
-        0.0f,               2.0f / screenHeight, 0.0f, 0.0f,
-        0.0f,               0.0f,               1.0f, 0.0f,
-        -1.0f + 2.0f * doorX / screenWidth,
-        -1.0f + 2.0f * doorY / screenHeight,
+        2.0f / (float)vpWidth, 0.0f,                       0.0f, 0.0f,
+        0.0f,                 2.0f / (float)vpHeight,     0.0f, 0.0f,
+        0.0f,                 0.0f,                       1.0f, 0.0f,
+        -1.0f + 2.0f * doorX / (float)vpWidth,
+        -1.0f + 2.0f * doorY / (float)vpHeight,
         0.0f, 1.0f
     };
 
@@ -533,10 +585,10 @@ void static drawControl(unsigned int controlShader)
 
     glUseProgram(controlShader);
 
-    const float controlWidth = 150.0f;
-    const float controlHeight = 150.0f;
-    const float controlX = 120.0f;      
-    const float controlY = screenHeight - controlHeight - 20.0f;  
+    const float controlWidth = 200.0f;
+    const float controlHeight = 200.0f;
+    const float controlX = 100.0f;
+    const float controlY = screenHeight - controlHeight - 24.0f;  
 
     float ortho[16] = {
         2.0f / screenWidth, 0.0f,               0.0f, 0.0f,
@@ -585,6 +637,99 @@ void static setup() {
     lineShader = createShader("line.vert", "line.frag");
     doorShader = createShader("door.vert", "door.frag");
     controlShader = createShader("control.vert", "control.frag");
+    busModelShader = createShader("model.vert", "model.frag");
+    roadShader = createShader("road.vert", "road.frag");
+
+    roadTexture = loadImageToTexture("./Resources/road.jpg");
+    if (roadTexture != 0) {
+        glBindTexture(GL_TEXTURE_2D, roadTexture);
+        glGenerateMipmap(GL_TEXTURE_2D);
+        glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_S, GL_REPEAT);
+        glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_T, GL_REPEAT);
+        glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, GL_LINEAR_MIPMAP_LINEAR);
+        glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, GL_LINEAR);
+        glBindTexture(GL_TEXTURE_2D, 0);
+    }
+
+    try {
+        std::vector<MeshData> busMeshData = loadGLB("./Resources/destroyed_bus_01.glb");
+        for (const auto& md : busMeshData)
+            busMeshes.push_back(uploadMesh(md));
+    }
+    catch (const std::exception& e) {
+        std::cerr << "Ucitavanje bus modela: " << e.what() << std::endl;
+    }
+    try {
+        std::vector<MeshData> doorMeshData = loadGLB("./Resources/metal_door.glb");
+        for (const auto& md : doorMeshData)
+            doorMeshes.push_back(uploadMesh(md));
+    }
+    catch (const std::exception& e) {
+        std::cerr << "Ucitavanje metal door modela: " << e.what() << std::endl;
+    }
+    try {
+        std::vector<MeshData> wheelMeshData = loadGLB("./Resources/the_adam_lz_steering_wheel.glb");
+        for (const auto& md : wheelMeshData)
+            steeringWheelMeshes.push_back(uploadMesh(md));
+    }
+    catch (const std::exception& e) {
+        std::cerr << "Ucitavanje steering wheel modela: " << e.what() << std::endl;
+    }
+    try {
+        std::vector<MeshData> stationMeshData = loadGLB("./Resources/bus_station.glb");
+        for (const auto& md : stationMeshData)
+            busStationMeshes.push_back(uploadMesh(md));
+    }
+    catch (const std::exception& e) {
+        std::cerr << "Ucitavanje bus station modela: " << e.what() << std::endl;
+    }
+    // Load all guy models for randomised passenger; each has a custom scale (uncomment to enable)
+    struct GuyModelEntry { const char* path; float scale; };
+    const GuyModelEntry guyModelEntries[] = {
+        { "./Resources/cyberpunk_guy.glb",  0.18f },
+        { "./Resources/diver_guy.glb",      0.0025f },
+        { "./Resources/knight_guy.glb",    0.02f },
+        { "./Resources/lil_guy.glb",       0.0009f },
+        { "./Resources/robocop_guyd.glb",  18.00f },
+        { "./Resources/soldier_guy.glb",   0.18f },
+        { "./Resources/young_guy.glb",     0.17f },
+        { "./Resources/monster_guy.glb",   8.00f },
+        { "./Resources/tattoo_guy.glb",   0.15f },
+        { "./Resources/doll_guy.glb",  0.8f },
+        { "./Resources/messi_guy.glb",  0.08f },
+        { "./Resources/barcelona_guy.glb",  0.2f },
+        { "./Resources/ronaldo_guy.glb",  0.16f },
+        { "./Resources/portugal_guy.glb",  0.18f },
+        { "./Resources/sponge_bob.glb",  0.08f },
+    };
+    for (const auto& entry : guyModelEntries) {
+        try {
+            std::vector<MeshData> meshData = loadGLB(entry.path);
+            std::vector<GLMesh> meshes;
+            for (const auto& md : meshData)
+                meshes.push_back(uploadMesh(md));
+            if (!meshes.empty()) {
+                guyMeshesList.push_back(std::move(meshes));
+                guyModelScales.push_back(entry.scale);
+            }
+        }
+        catch (const std::exception& e) {
+            std::cerr << "Ucitavanje guy modela " << entry.path << ": " << e.what() << std::endl;
+        }
+    }
+    // Load policeman model (enters on K, does not count as passenger)
+    try {
+        std::vector<MeshData> policemanData = loadGLB("./Resources/policeman.glb");
+        for (const auto& md : policemanData)
+            policemanMeshes.push_back(uploadMesh(md));
+    }
+    catch (const std::exception& e) {
+        std::cerr << "Ucitavanje policeman modela: " << e.what() << std::endl;
+    }
+    // All passengers share the same spawn point outside
+    passengerSlots.resize(MAX_PASSENGER_SLOTS);
+    for (int i = 0; i < MAX_PASSENGER_SLOTS; ++i)
+        passengerSlots[i].outsideOffset = glm::vec3(0.0f, 0.0f, 0.0f);
 }
 
 int main()
@@ -718,26 +863,356 @@ int main()
         doorQuad, sizeof(doorQuad), VAOdoor, EBOdoor,
         controlQuad, sizeof(controlQuad), VAOcontrol, EBOcontrol);
 
+    // Semicircle road (half cylinder) so image visible when camera pans 90 left/right
+    const float roadR = 160.0f;   // radius from camera
+    const float roadH = 150.0f;   // half height (y)
+    const int roadSegments = 48;   // smooth half circle
+    const int roadNumVerts = (roadSegments + 1) * 2;
+    const int roadNumIndices = roadSegments * 6;
+    std::vector<float> roadVerts;
+    roadVerts.reserve(roadNumVerts * 5);
+    const float angleHalf = 2.1f; // arc width (radians)
+    for (int i = 0; i <= roadSegments; ++i) {
+        float t = (float)i / (float)roadSegments;
+        float angle = -angleHalf + t * (2.0f * angleHalf);
+        float x = -roadR * cosf(angle);
+        float z = roadR * sinf(angle);
+        float u = t;
+        for (int j = 0; j < 2; ++j) {
+            float y = (j == 0) ? -roadH : roadH;
+            float v = (float)j;
+            roadVerts.push_back(x);
+            roadVerts.push_back(y);
+            roadVerts.push_back(z);
+            roadVerts.push_back(u);
+            roadVerts.push_back(v);
+        }
+    }
+    std::vector<unsigned int> roadIndices;
+    roadIndices.reserve(roadNumIndices);
+    for (int i = 0; i < roadSegments; ++i) {
+        int a = i * 2, b = (i + 1) * 2;
+        roadIndices.push_back(a);
+        roadIndices.push_back(b);
+        roadIndices.push_back(b + 1);
+        roadIndices.push_back(a);
+        roadIndices.push_back(b + 1);
+        roadIndices.push_back(a + 1);
+    }
+    roadIndexCount = (int)roadIndices.size();
+    glGenVertexArrays(1, &VAOroad);
+    glGenBuffers(1, &VBOroad);
+    glGenBuffers(1, &EBOroad);
+    glBindVertexArray(VAOroad);
+    glBindBuffer(GL_ARRAY_BUFFER, VBOroad);
+    glBufferData(GL_ARRAY_BUFFER, roadVerts.size() * sizeof(float), roadVerts.data(), GL_STATIC_DRAW);
+    glBindBuffer(GL_ELEMENT_ARRAY_BUFFER, EBOroad);
+    glBufferData(GL_ELEMENT_ARRAY_BUFFER, roadIndices.size() * sizeof(unsigned int), roadIndices.data(), GL_STATIC_DRAW);
+    glVertexAttribPointer(0, 3, GL_FLOAT, GL_FALSE, 5 * sizeof(float), (void*)0);
+    glEnableVertexAttribArray(0);
+    glVertexAttribPointer(1, 2, GL_FLOAT, GL_FALSE, 5 * sizeof(float), (void*)(3 * sizeof(float)));
+    glEnableVertexAttribArray(1);
+    glBindVertexArray(0);
+
     glClearColor(0.3f, 0.5f, 0.8f, 1.0f);
+    if (depthTestEnabled) glEnable(GL_DEPTH_TEST); else glDisable(GL_DEPTH_TEST);
+    if (cullFaceEnabled) { glEnable(GL_CULL_FACE); glCullFace(GL_BACK); } else glDisable(GL_CULL_FACE);
     float lastTime = glfwGetTime();
 
+    const float driverYawInitial = -1.4f;
+    const float driverYawHalfRange = 1.57079633f;
+    const float driverYawMin = driverYawInitial - driverYawHalfRange;
+    const float driverYawMax = driverYawInitial + driverYawHalfRange;
+    const float driverPitchHalfRange = 0.2f;
+    const float driverPitchMin = -driverPitchHalfRange;
+    const float driverPitchMax = driverPitchHalfRange;
+    const float mouseSensitivity = 0.002f;  // camera look with mouse
+    const float driverLookDistance = 3.0f;
+    float driverYaw = driverYawInitial;
+    float driverPitch = 0.0f;
+    double lastMouseX = 0.0, lastMouseY = 0.0;
+    bool mouseInitialized = false;
+    glm::vec3 driverCameraPos(-2.36f, 0.75f, 0.38f);
+    glm::vec3 lightDir(0.3f, -0.5f, -0.4f);
+    glm::vec3 lightColor(1.0f, 0.95f, 0.9f);
+    // Interior light above/near steering wheel so wheel is lit (wheel at ~(-2.6, 0.69, 0.38))
+    glm::vec3 interiorLightPos(-2.35f, 1.0f, 0.35f);
+    glm::vec3 interiorLightColor(1.0f, 0.98f, 0.92f);
+    float interiorLightIntensity = 2.2f;
+
+    bool overviewCamera = false;
+    bool xKeyWasDown = false;
+    bool tKeyWasDown = false;
+    bool fKeyWasDown = false;
+    // Overview: camera far outside bus to see whole scene (toggle with X)
+    const glm::vec3 overviewCamPos(-12.0f, 6.0f, 3.0f);
+    const glm::vec3 overviewLookAt(-1.0f, 0.2f, 0.0f);
+
     while (!glfwWindowShouldClose(window)) {
-        if (glfwGetKey(window, GLFW_KEY_ESCAPE) == GLFW_PRESS) 
+        if (glfwGetKey(window, GLFW_KEY_ESCAPE) == GLFW_PRESS)
             break;
 
-        glClear(GL_COLOR_BUFFER_BIT);
+        // X: toggle overview camera (far outside bus)
+        {
+            bool xDown = (glfwGetKey(window, GLFW_KEY_X) == GLFW_PRESS);
+            if (xDown && !xKeyWasDown)
+                overviewCamera = !overviewCamera;
+            xKeyWasDown = xDown;
+        }
+        // T: uključi/isključi testiranje dubine
+        {
+            bool tDown = (glfwGetKey(window, GLFW_KEY_T) == GLFW_PRESS);
+            if (tDown && !tKeyWasDown) {
+                depthTestEnabled = !depthTestEnabled;
+                if (depthTestEnabled) glEnable(GL_DEPTH_TEST); else glDisable(GL_DEPTH_TEST);
+            }
+            tKeyWasDown = tDown;
+        }
+        // F: uključi/isključi uklanjanje naličja (backface culling)
+        {
+            bool fDown = (glfwGetKey(window, GLFW_KEY_F) == GLFW_PRESS);
+            if (fDown && !fKeyWasDown) {
+                cullFaceEnabled = !cullFaceEnabled;
+                if (cullFaceEnabled) { glEnable(GL_CULL_FACE); glCullFace(GL_BACK); } else glDisable(GL_CULL_FACE);
+            }
+            fKeyWasDown = fDown;
+        }
+
+        glClear(GL_COLOR_BUFFER_BIT | GL_DEPTH_BUFFER_BIT);
 
         float currentTime = glfwGetTime();
         float deltaTime = currentTime - lastTime;
         lastTime = currentTime;
 
-        drawDoor(doorShader, VAOdoor, isOpen);
+        if (busState == MOVING)
+            roadScrollTime += deltaTime;
+        // roadScrollTime unchanged when STOPPED -> road zoom stops
+
+        float doorSlideTarget = isOpen ? doorSlideLength : 0.0f;
+        float doorSlideDelta = doorSlideSpeed * deltaTime;
+        if (doorSlideOffset < doorSlideTarget) {
+            doorSlideOffset = (doorSlideOffset + doorSlideDelta >= doorSlideTarget) ? doorSlideTarget : doorSlideOffset + doorSlideDelta;
+        } else if (doorSlideOffset > doorSlideTarget) {
+            doorSlideOffset = (doorSlideOffset - doorSlideDelta <= doorSlideTarget) ? doorSlideTarget : doorSlideOffset - doorSlideDelta;
+        }
+
+        if (addedPolicemanThisFrame) {
+            int idx = travelers - 1;
+            if (idx >= 0 && idx < (int)passengerSlots.size())
+                passengerSlots[idx].modelIndex = -1;  // -1 = policeman
+            prevTravelers = travelers;
+            addedPolicemanThisFrame = false;
+        }
+        // Each passenger slot animates toward target: slot i target = (i < travelers) ? 1 : 0
+        if (travelers > prevTravelers && !guyMeshesList.empty()) {
+            static std::mt19937 gen(static_cast<unsigned>(std::random_device{}()));
+            int idx = travelers - 1;
+            if (idx >= 0 && idx < (int)passengerSlots.size()) {
+                int numModels = (int)guyMeshesList.size();
+                std::vector<int> inUse;
+                for (int j = 0; j < idx; ++j)
+                    if (passengerSlots[j].modelIndex >= 0) inUse.push_back(passengerSlots[j].modelIndex);
+                std::vector<int> available;
+                for (int m = 0; m < numModels; ++m) {
+                    bool used = false;
+                    for (int u : inUse) if (u == m) { used = true; break; }
+                    if (!used) available.push_back(m);
+                }
+                if (available.empty())
+                    available.push_back(0);  // allow reuse if more travelers than models
+                passengerSlots[idx].modelIndex = available[std::uniform_int_distribution<int>(0, (int)available.size() - 1)(gen)];
+            }
+        }
+        prevTravelers = travelers;
+        float guyDelta = guyEnterSpeed * deltaTime;
+        for (int i = 0; i < (int)passengerSlots.size(); ++i) {
+            float target = (i < travelers) ? 1.0f : 0.0f;
+            float& enterT = passengerSlots[i].enterT;
+            if (enterT < target)
+                enterT = (enterT + guyDelta >= target) ? target : enterT + guyDelta;
+            else if (enterT > target)
+                enterT = (enterT - guyDelta <= target) ? target : enterT - guyDelta;
+        }
+        // Truckanje: very subtle Y shake when bus is moving
+        float shakeY = (busState == MOVING) ? (0.003f * sinf(currentTime * 16.0f)) : 0.0f;
+
+        // Camera look with mouse (driver view only; overview uses fixed camera)
+        {
+            double mx, my;
+            glfwGetCursorPos(window, &mx, &my);
+            if (!mouseInitialized) {
+                lastMouseX = mx;
+                lastMouseY = my;
+                mouseInitialized = true;
+            }
+            if (!overviewCamera) {
+                driverYaw += (float)(mx - lastMouseX) * mouseSensitivity;
+                driverPitch -= (float)(my - lastMouseY) * mouseSensitivity;
+                if (driverYaw < driverYawMin) driverYaw = driverYawMin;
+                if (driverYaw > driverYawMax) driverYaw = driverYawMax;
+                if (driverPitch < driverPitchMin) driverPitch = driverPitchMin;
+                if (driverPitch > driverPitchMax) driverPitch = driverPitchMax;
+            }
+            lastMouseX = mx;
+            lastMouseY = my;
+        }
+
+        float cp = cosf(driverPitch);
+        float sp = sinf(driverPitch);
+        glm::vec3 forward(sinf(driverYaw) * cp, sp, -cosf(driverYaw) * cp);
+        glm::vec3 up(0.0f, 1.0f, 0.0f);
+        glm::vec3 driverLookAt = driverCameraPos + forward * driverLookDistance;
+        glm::vec3 camPos = driverCameraPos + glm::vec3(0.0f, shakeY, 0.0f);
+        glm::vec3 lookAt = driverLookAt + glm::vec3(0.0f, shakeY, 0.0f);
+        if (overviewCamera) {
+            camPos = overviewCamPos;
+            lookAt = overviewLookAt;
+        }
+
+        const float wheelOffsetInFront = 0.24f;
+        const float doorOffsetToRight = -1.14f;
+        const float wheelScale = 0.3f;
+        const float doorScale = 0.74f;
+
+        glm::vec3 wheelPos = driverCameraPos + glm::vec3(-wheelOffsetInFront, -0.06f, -0.002f);
+        glm::vec3 doorPos = driverCameraPos + glm::vec3(-0.18f, -0.2f, doorOffsetToRight);
+
+        glViewport(0, 0, screenWidth, screenHeight);
+        if (!busMeshes.empty() || !doorMeshes.empty() || !steeringWheelMeshes.empty() || !busStationMeshes.empty() || !guyMeshesList.empty() || !policemanMeshes.empty() || roadTexture != 0) {
+            glm::mat4 proj = glm::perspective(glm::radians(60.0f), (float)screenWidth / (float)screenHeight, 0.1f, 200.0f);
+            glm::mat4 view = glm::lookAt(camPos, lookAt, up);
+
+            if (roadTexture != 0 && VAOroad != 0) {
+                glUseProgram(roadShader);
+                glm::mat4 roadModel(1.0f);
+                glm::mat4 roadMVP = proj * view * roadModel;
+                glUniformMatrix4fv(glGetUniformLocation(roadShader, "MVP"), 1, GL_FALSE, glm::value_ptr(roadMVP));
+                float roadZoom = 1.0f - 0.04f * std::fmin(1.0f, roadScrollTime * 0.12f); // slightly bigger when moving; stays when stopped (faster zoom)
+                glUniform1f(glGetUniformLocation(roadShader, "uRoadZoom"), roadZoom);
+                glActiveTexture(GL_TEXTURE0);
+                glBindTexture(GL_TEXTURE_2D, roadTexture);
+                glUniform1i(glGetUniformLocation(roadShader, "tex"), 0);
+                glBindVertexArray(VAOroad);
+                glDrawElements(GL_TRIANGLES, roadIndexCount, GL_UNSIGNED_INT, 0);
+                glBindVertexArray(0);
+            }
+
+            if (!busMeshes.empty()) {
+                glm::mat4 busModel = glm::scale(glm::mat4(1.0f), glm::vec3(0.4f));
+                drawBusModel(busModelShader, busMeshes, proj, view, busModel, lightDir, lightColor, camPos, interiorLightPos, interiorLightColor, interiorLightIntensity);
+            }
+
+            if (!steeringWheelMeshes.empty()) {
+                float wheelWobble = (busState == MOVING) ? (0.1f * sinf(currentTime * 8.0f)) : 0.0f; // only left-right turn (steering), no vertical
+                glm::mat4 wheelModel = glm::translate(glm::mat4(1.0f), wheelPos);
+                wheelModel = glm::rotate(wheelModel, -1.57079633f, glm::vec3(0.0f, 1.0f, 0.0f));
+                wheelModel = glm::rotate(wheelModel, wheelWobble, glm::vec3(0.0f, 1.0f, 0.0f)); // Y only: rim turns left/right
+                wheelModel = glm::scale(wheelModel, glm::vec3(wheelScale));
+                drawBusModel(busModelShader, steeringWheelMeshes, proj, view, wheelModel, lightDir, lightColor, camPos, interiorLightPos, interiorLightColor, interiorLightIntensity);
+            }
+
+            if (!doorMeshes.empty()) {
+                glm::mat4 doorModel = glm::translate(glm::mat4(1.0f), doorPos);
+                doorModel = glm::rotate(doorModel, 1.57079633f, glm::vec3(0.0f, 1.0f, 0.0f));
+                doorModel = glm::translate(doorModel, glm::vec3(0.0f, 0.0f, doorSlideOffset)); // slide 90° to road direction (Z)
+                doorModel = glm::scale(doorModel, glm::vec3(doorScale));
+                drawBusModel(busModelShader, doorMeshes, proj, view, doorModel, lightDir, lightColor, camPos, interiorLightPos, interiorLightColor, interiorLightIntensity);
+            }
+
+            // Bus station at spawn point (further from bus, rotated 90° right, lower on Y)
+            if (!busStationMeshes.empty()) {
+                const float stationZ = -1.2f;   // further from bus than guy spawn
+                const float stationY = -0.45f;  // more down
+                glm::vec3 stationPos = doorPos + glm::vec3(-0.1f, stationY, stationZ);
+                const float stationScale = 0.35f;
+                glm::mat4 stationModel = glm::translate(glm::mat4(1.0f), stationPos);
+                stationModel = glm::rotate(stationModel, 0.0f, glm::vec3(0.0f, 1.0f, 0.0f)); // 90° right
+                stationModel = glm::scale(stationModel, glm::vec3(stationScale));
+                drawBusModel(busModelShader, busStationMeshes, proj, view, stationModel, lightDir, lightColor, camPos, interiorLightPos, interiorLightColor, interiorLightIntensity);
+            }
+
+            // Shared path constants (same animation for all slots)
+            const float guyOutsideZ = -0.65f;
+            glm::vec3 guyJustInside = driverCameraPos + glm::vec3(-0.05f, -0.22f, -0.28f);  // just past door, a bit more forward
+            const float yawFacingBus = -0.1f;
+            const float turnLeft90 = 1.57079633f;
+            const float turn180 = 3.14159265f;
+            const float yawAfterTurn = yawFacingBus + turnLeft90;
+            const float stepForward = 0.35f;
+            glm::vec3 guyFurtherInside = guyJustInside + stepForward * glm::vec3(std::sin(yawAfterTurn), 0.0f, -std::cos(yawAfterTurn));
+            const float phase1Duration = 0.4f;
+            const float phase2Duration = 0.3f;
+
+            for (int i = 0; i < (int)passengerSlots.size(); ++i) {
+                bool slotActive = (i < travelers) || (passengerSlots[i].enterT > 0.0001f);
+                if (!slotActive) continue;
+                const PassengerSlot& slot = passengerSlots[i];
+                bool isPoliceman = (slot.modelIndex == -1);
+                bool validGuy = !isPoliceman && slot.modelIndex >= 0 && slot.modelIndex < (int)guyMeshesList.size() && !guyMeshesList[slot.modelIndex].empty();
+                if (!isPoliceman && !validGuy) continue;
+                const std::vector<GLMesh>& guyMeshes = isPoliceman ? policemanMeshes : guyMeshesList[slot.modelIndex];
+                if (guyMeshes.empty()) continue;
+
+                glm::vec3 guyOutsidePos = doorPos + glm::vec3(0.0f, 0.0f, guyOutsideZ) + slot.outsideOffset;
+                float distEnter = glm::length(guyJustInside - guyOutsidePos);
+                float phase3Duration = (distEnter > 0.0001f) ? (phase1Duration * stepForward / distEnter) : 0.3f;
+                if (phase3Duration > 0.3f) phase3Duration = 0.3f;
+                float phase3End = phase1Duration + phase2Duration + phase3Duration;
+
+                float enterT = slot.enterT;
+                glm::vec3 guyPos;
+                float guyYaw;
+
+                if (enterT <= phase1Duration) {
+                    float t1 = enterT / phase1Duration;
+                    guyPos = glm::mix(guyOutsidePos, guyJustInside, t1);
+                    guyYaw = yawFacingBus;
+                }
+                else if (enterT <= phase1Duration + phase2Duration) {
+                    guyPos = guyJustInside;
+                    float turnT = (enterT - phase1Duration) / phase2Duration;
+                    guyYaw = yawFacingBus + turnT * turnLeft90;
+                }
+                else if (enterT <= phase3End) {
+                    float t3 = (enterT - phase1Duration - phase2Duration) / phase3Duration;
+                    if (t3 > 1.0f) t3 = 1.0f;
+                    guyPos = glm::mix(guyJustInside, guyFurtherInside, t3);
+                    guyYaw = yawAfterTurn;
+                }
+                else {
+                    guyPos = guyFurtherInside;
+                    float phase4Duration = 1.0f - phase3End;
+                    float t4 = (phase4Duration > 0.0001f) ? (enterT - phase3End) / phase4Duration : 1.0f;
+                    if (t4 > 1.0f) t4 = 1.0f;
+                    guyYaw = yawAfterTurn + t4 * turn180;
+                }
+
+                float guyScale = isPoliceman ? policemanScale : 0.18f;
+                if (!isPoliceman && slot.modelIndex < (int)guyModelScales.size())
+                    guyScale = guyModelScales[slot.modelIndex];
+                glm::mat4 guyModel = glm::translate(glm::mat4(1.0f), guyPos);
+                guyModel = glm::rotate(guyModel, guyYaw, glm::vec3(0.0f, 1.0f, 0.0f));
+                guyModel = glm::scale(guyModel, glm::vec3(guyScale));
+                drawBusModel(busModelShader, guyMeshes, proj, view, guyModel, lightDir, lightColor, camPos, interiorLightPos, interiorLightColor, interiorLightIntensity);
+            }
+        }
+
+        int mapSize = mapViewportSize();
+        int mapHeight = (int)(mapSize * 0.8f); // a bit less high
+        glViewport(screenWidth - mapSize, screenHeight - mapHeight, mapSize, mapHeight);
+        glDisable(GL_DEPTH_TEST);  // mapa/2D bez dubine
         drawCurve(lineShader, VAOcurve, curvePoints);
         std::vector<float> stations = drawStations(stationShader, textShader, VAOstation, N, points, stationsWithColor);
         drawBus(busShader, VAObus, bus, curve, curvePoints, position, stations, deltaTime);
         if (controlOn) {
             drawControl(controlShader);  
         }
+        // 2D door in scaled right-angle 2D map viewport (bottom-left corner)
+        const float doorMapX = 12.0f;
+        const float doorMapY = 12.0f;
+        const float doorMapW = (float)mapSize * 0.18f;
+        const float doorMapH = doorMapW * (900.0f / 700.0f);  // keep aspect
+        drawDoor(doorShader, VAOdoor, isOpen, mapSize, mapHeight, doorMapX, doorMapY, doorMapW, doorMapH);
 
         std::string info = "Broj putnika: " + std::to_string(travelers) +
             "  Broj naplacenih kazni: " + std::to_string(punishments);
@@ -754,9 +1229,18 @@ int main()
             screenHeight - 50.0f,     
             0.7f,
             0.8f, 0.6f, 0.4f);
+        if (depthTestEnabled) glEnable(GL_DEPTH_TEST);  // vrati stanje prema podešavanju
 
         glfwSwapBuffers(window);
         glfwPollEvents();
+
+        // 75 FPS frame limiter
+        const double targetFrameTime = 1.0 / 75.0;
+        double frameEnd = glfwGetTime();
+        double elapsed = frameEnd - currentTime;
+        if (elapsed < targetFrameTime) {
+            std::this_thread::sleep_for(std::chrono::duration<double>(targetFrameTime - elapsed));
+        }
     }
 
     std::cout << "Zatvaranje programa..." << std::endl;
@@ -766,6 +1250,12 @@ int main()
 	glDeleteProgram(lineShader);
 	glDeleteProgram(doorShader);
 	glDeleteProgram(controlShader);
+    glDeleteProgram(busModelShader);
+    glDeleteProgram(roadShader);
+    if (roadTexture != 0) glDeleteTextures(1, &roadTexture);
+    if (VAOroad != 0) glDeleteVertexArrays(1, &VAOroad);
+    if (VBOroad != 0) glDeleteBuffers(1, &VBOroad);
+    if (EBOroad != 0) glDeleteBuffers(1, &EBOroad);
     glDeleteVertexArrays(1, &VAOcurve);
     glDeleteVertexArrays(1, &VAOstation);
     glDeleteVertexArrays(1, &VAObus);

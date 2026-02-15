@@ -1,4 +1,4 @@
-﻿<?xml version="1.0" encoding="utf-8"?>
+<?xml version="1.0" encoding="utf-8"?>
 <Project ToolsVersion="4.0" xmlns="http://schemas.microsoft.com/developer/msbuild/2003">
   <ItemGroup>
     <Filter Include="Source Files">
@@ -21,12 +21,18 @@
     <ClCompile Include="Source\Util.cpp">
       <Filter>Source Files</Filter>
     </ClCompile>
+    <ClCompile Include="Source\ModelUtil.cpp">
+      <Filter>Source Files</Filter>
+    </ClCompile>
   </ItemGroup>
   <ItemGroup>
     <ClInclude Include="Header\stb_image.h">
       <Filter>Header Files</Filter>
     </ClInclude>
     <ClInclude Include="Header\Util.h">
+      <Filter>Header Files</Filter>
+    </ClInclude>
+    <ClInclude Include="Header\ModelUtil.h">
       <Filter>Header Files</Filter>
     </ClInclude>
   </ItemGroup>
@@ -36,6 +42,8 @@
     <None Include="station.frag" />
     <None Include="bus.vert" />
     <None Include="bus.frag" />
+    <None Include="model.vert" />
+    <None Include="model.frag" />
     <None Include="text.vert" />
     <None Include="text.frag" />
     <None Include="line.frag" />
@@ -43,6 +51,15 @@
     <None Include="door.vert" />
     <None Include="control.frag" />
     <None Include="control.vert" />
+    <None Include="..\..\..\OpenGluitar3D\res\models\destroyed_bus_01.glb">
+      <Filter>Resource Files</Filter>
+    </None>
+    <None Include="vcpkg.json" />
+    <None Include="vcpkg-configuration.json" />
+    <None Include="road.vert" />
+    <None Include="road.frag" />
+    <None Include=".gitignore" />
+    <None Include="door.frag" />
   </ItemGroup>
   <ItemGroup>
     <Image Include="..\..\..\..\Pictures\Saved Pictures\control.png">

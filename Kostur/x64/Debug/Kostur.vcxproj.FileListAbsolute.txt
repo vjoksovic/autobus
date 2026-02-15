@@ -1,3 +1,7 @@
 C:\Users\Vuk\Documents\Vasa\Grafika\RG_V4\Kostur\x64\Debug\glew32.dll
 C:\Users\Veljko\Desktop\racunarska grafika\projekat1\Kostur\x64\Debug\glew32.dll
-C:\Users\Veljko\Desktop\rg\projekat1\Autobus\x64\Debug\glew32.dll
+D:\Veljko\Documents\Autobus\x64\Debug\glew32.dll
+D:\Veljko\Documents\Autobus\x64\Debug\assimp-vc143-mtd.dll
+D:\Veljko\Documents\Autobus\x64\Debug\zlibd1.dll
+D:\Veljko\Documents\Autobus\x64\Debug\pugixml.dll
+D:\Veljko\Documents\Autobus\Kostur\x64\Debug\Kostur.vcxproj.Up2Date

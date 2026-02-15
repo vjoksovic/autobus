@@ -8,6 +8,10 @@
 #define STB_IMAGE_IMPLEMENTATION
 #include "../Header/stb_image.h"
 
+#include <glm/glm.hpp>
+#include <glm/gtc/matrix_transform.hpp>
+#include <glm/gtc/type_ptr.hpp>
+
 // Autor: Nedeljko Tesanovic
 // Opis: pomocne funkcije za zaustavljanje programa, ucitavanje sejdera, tekstura i kursora
 // Smeju se koristiti tokom izrade projekta
@@ -148,7 +152,7 @@ GLFWcursor* loadImageToCursor(const char* filePath) {
         image.height = TextureHeight;
         image.pixels = ImageData;
 
-        // Tacka na površini slike kursora koja se ponaša kao hitboks, moze se menjati po potrebi
+        // Tacka na povrï¿½ini slike kursora koja se ponaï¿½a kao hitboks, moze se menjati po potrebi
         // Trenutno je gornji levi ugao, odnosno na 20% visine i 20% sirine slike kursora
         int hotspotX = TextureWidth / 5;
         int hotspotY = TextureHeight / 5;
@@ -189,4 +193,30 @@ void preprocessTexture(unsigned& texture, const char* filepath) {
     glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, GL_LINEAR);
     glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, GL_LINEAR);
     glBindTexture(GL_TEXTURE_2D, 0);
+}
+
+void setMat4(GLuint prog, const char* name, const glm::mat4& m) {
+    glUniformMatrix4fv(glGetUniformLocation(prog, name),
+        1, GL_FALSE, glm::value_ptr(m));
+}
+void setMat3(GLuint prog, const char* name, const glm::mat3& m) {
+    glUniformMatrix3fv(glGetUniformLocation(prog, name),
+        1, GL_FALSE, glm::value_ptr(m));
+}
+void setMat3(GLuint prog, const char* name, const glm::mat4& m) {
+    glm::mat3 upper = glm::mat3(m);
+    glUniformMatrix3fv(glGetUniformLocation(prog, name),
+        1, GL_FALSE, glm::value_ptr(upper));
+}
+void setVec3(GLuint prog, const char* name, const glm::vec3& v) {
+    glUniform3fv(glGetUniformLocation(prog, name), 1, glm::value_ptr(v));
+}
+void setVec4(GLuint prog, const char* name, const glm::vec4& v) {
+    glUniform4fv(glGetUniformLocation(prog, name), 1, glm::value_ptr(v));
+}
+void setInt(GLuint prog, const char* name, int v) {
+    glUniform1i(glGetUniformLocation(prog, name), v);
+}
+void setFloat(GLuint prog, const char* name, float v) {
+    glUniform1f(glGetUniformLocation(prog, name), v);
 }
